@@ -13,8 +13,4 @@ final class Album {
         this.name = name == null || name.trim().isEmpty()
                 ? MediaItem.displayNameForPath(this.relativePath) : name;
     }
-
-    String label() {
-        return name + "  ·  " + items.size() + "개\n" + relativePath;
-    }
 }

@@ -5,4 +5,5 @@
     <color name="surface">#FFFFFF</color>
     <color name="text_primary">#17201C</color>
     <color name="text_secondary">#5E6963</color>
+    <color name="placeholder">#DDE1DD</color>
 </resources>

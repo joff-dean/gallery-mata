@@ -15,10 +15,11 @@ final class MediaItem {
     final long durationMs;
     final long size;
     final long modifiedSeconds;
+    final long takenMs;
 
     MediaItem(Uri uri, long id, String name, String relativePath, String albumName,
               String mimeType, boolean video, int width, int height,
-              long durationMs, long size, long modifiedSeconds) {
+              long durationMs, long size, long modifiedSeconds, long takenMs) {
         this.uri = uri;
         this.id = id;
         this.name = name == null ? "이름 없음" : name;
@@ -32,6 +33,7 @@ final class MediaItem {
         this.durationMs = durationMs;
         this.size = size;
         this.modifiedSeconds = modifiedSeconds;
+        this.takenMs = takenMs > 0 ? takenMs : modifiedSeconds * 1000L;
     }
 
     static String normalizePath(String value) {
