@@ -9,6 +9,7 @@ import android.provider.MediaStore;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -21,18 +22,19 @@ final class AlbumRepository {
         this.context = context.getApplicationContext();
     }
 
+    /** Every accessible folder, most recently touched first; items inside are newest first. */
     List<Album> scan() {
         Map<String, Album> albums = new LinkedHashMap<>();
         query(false, albums);
         query(true, albums);
         List<Album> result = new ArrayList<>(albums.values());
-        result.removeIf(album -> album.items.isEmpty());
-        result.sort((a, b) -> {
-            int bySize = Integer.compare(b.items.size(), a.items.size());
-            return bySize != 0 ? bySize : a.name.compareToIgnoreCase(b.name);
-        });
+        for (Album album : result) album.items.sort(NEWEST_FIRST);
+        result.sort((a, b) -> NEWEST_FIRST.compare(a.items.get(0), b.items.get(0)));
         return result;
     }
+
+    static final Comparator<MediaItem> NEWEST_FIRST =
+            Comparator.comparingLong((MediaItem item) -> item.takenMs).reversed();
 
     private void query(boolean videos, Map<String, Album> albums) {
         ContentResolver resolver = context.getContentResolver();
@@ -50,6 +52,7 @@ final class AlbumRepository {
                 MediaStore.MediaColumns.HEIGHT,
                 MediaStore.MediaColumns.SIZE,
                 MediaStore.MediaColumns.DATE_MODIFIED,
+                MediaStore.MediaColumns.DATE_TAKEN,
                 MediaStore.Images.ImageColumns.BUCKET_DISPLAY_NAME);
         if (durationColumn != null) projectionList.add(durationColumn);
 
@@ -65,6 +68,7 @@ final class AlbumRepository {
             int heightCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.HEIGHT);
             int sizeCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.SIZE);
             int modifiedCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DATE_MODIFIED);
+            int takenCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DATE_TAKEN);
             int albumCol = cursor.getColumnIndexOrThrow(MediaStore.Images.ImageColumns.BUCKET_DISPLAY_NAME);
             int durationCol = durationColumn == null ? -1 : cursor.getColumnIndexOrThrow(durationColumn);
 
@@ -79,19 +83,30 @@ final class AlbumRepository {
                         cursor.getString(mimeCol), videos,
                         cursor.getInt(widthCol), cursor.getInt(heightCol),
                         durationCol < 0 ? 0 : cursor.getLong(durationCol),
-                        cursor.getLong(sizeCol), cursor.getLong(modifiedCol)));
+                        cursor.getLong(sizeCol), cursor.getLong(modifiedCol),
+                        cursor.getLong(takenCol)));
             }
         } catch (SecurityException ignored) {
             // The UI explains limited/denied access and lets the user request it again.
         }
     }
 
-    static boolean looksLikeSource(Album album) {
-        String value = (album.name + " " + album.relativePath).toLowerCase(Locale.ROOT)
-                .replace(" ", "").replace("-", "").replace("_", "");
-        return value.contains("screenshot") || value.contains("screenshots")
-                || value.contains("screenrecord") || value.contains("화면캡처")
-                || value.contains("화면녹화") || value.contains("download")
-                || value.contains("다운로드");
+    private static final String[] INBOX_WORDS = {
+            "camera", "카메라", "screenshot", "screenrecord", "화면캡처", "화면녹화", "스크린샷",
+            "download", "다운로드", "kakaotalk", "카카오톡", "instagram", "facebook", "messenger",
+            "twitter", "whatsapp", "telegram", "bluetooth", "quickshare", "nearbyshare"};
+
+    /** Folders that apps dump mixed pictures into. They say nothing about what belongs in them. */
+    static boolean looksLikeInbox(String path) {
+        String value = MediaItem.displayNameForPath(path).toLowerCase(Locale.ROOT)
+                .replaceAll("[ _-]", "");
+        for (String word : INBOX_WORDS) if (value.startsWith(word)) return true;
+        return value.equals("dcim") || value.equals("pictures") || value.equals("movies");
+    }
+
+    /** Android only lets apps move images under DCIM/ or Pictures/, and videos also under Movies/. */
+    static boolean canReceive(String path, boolean onlyVideos) {
+        return path.startsWith("DCIM/") || path.startsWith("Pictures/")
+                || (onlyVideos && path.startsWith("Movies/"));
     }
 }

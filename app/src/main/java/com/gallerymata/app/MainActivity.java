@@ -3,23 +3,29 @@ package com.gallerymata.app;
 import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
-import android.app.PendingIntent;
-import android.app.RecoverableSecurityException;
-import android.content.ContentValues;
+import android.content.ActivityNotFoundException;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Intent;
-import android.content.IntentSender;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
-import android.graphics.Color;
+import android.graphics.Insets;
 import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.provider.MediaStore;
+import android.provider.Settings;
+import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
-import android.widget.Button;
+import android.view.WindowInsets;
+import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ListView;
 import android.widget.ProgressBar;
@@ -28,544 +34,822 @@ import android.widget.Toast;
 
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 
-public final class MainActivity extends Activity {
+/** Gallery grid; selecting pictures reveals recent folders to move to, or sorts them automatically. */
+public final class MainActivity extends Activity implements MediaMover.Listener, PhotoGrid.Listener {
     private static final int REQUEST_MEDIA = 110;
-    private static final int REQUEST_WRITE_BATCH = 120;
-    private static final int REQUEST_WRITE_SINGLE = 121;
+    private static final int RECENT_FOLDERS = 12;
+    private static final String PREF_INCLUDED = "sort_included";
+    private static final String PREF_EXCLUDED = "sort_excluded";
+    private static final String PREF_QUICK_MOVE_ASKED = "quick_move_asked";
 
-    private final ExecutorService worker = Executors.newSingleThreadExecutor();
-    private final ExecutorService thumbnailWorker = Executors.newFixedThreadPool(2);
+    private final ExecutorService io = Executors.newSingleThreadExecutor();
+    private final ExecutorService analysis = Executors.newSingleThreadExecutor();
+    /** Bumped to stop whatever the analysis thread is doing. */
+    private final AtomicInteger analysisRun = new AtomicInteger();
     private final List<Album> albums = new ArrayList<>();
-    private final Set<String> targetPaths = new HashSet<>();
-    private final Set<String> sourcePaths = new HashSet<>();
-    private List<ClassifierEngine.Suggestion> suggestions = new ArrayList<>();
+    private List<String> recentPaths = new ArrayList<>();
 
-    private FeatureStore featureStore;
-    private AlbumRepository albumRepository;
-    private TextView status;
-    private TextView selectionSummary;
-    private TextView resultSummary;
-    private ProgressBar progress;
-    private ListView resultList;
-    private Button scanButton;
-    private Button targetButton;
-    private Button sourceButton;
-    private Button analyzeButton;
-    private Button moveButton;
-    private Button undoButton;
-    private ResultAdapter resultAdapter;
+    private FeatureStore store;
+    private AlbumRepository repository;
+    private ClassifierEngine engine;
+    private MediaMover mover;
+    private Thumbnails thumbnails;
+    private static final String PREF_COLUMNS = "grid_columns";
+    private SharedPreferences preferences;
 
-    private List<MovePlan> pendingPlans = new ArrayList<>();
-    private long pendingUndoBatch = -1;
-    private long activeMoveBatch = -1;
-    private int moveSuccessCount;
-    private int api29Index;
+    private String folderPath; // null shows every folder
+    private boolean analysing;
+    private ReviewAdapter review;
 
-    @Override protected void onCreate(Bundle savedInstanceState) {
-        super.onCreate(savedInstanceState);
-        featureStore = new FeatureStore(this);
-        albumRepository = new AlbumRepository(this);
+    private TextView title;
+    private TextView leftAction;
+    private TextView rightAction;
+    private FrameLayout body;
+    private PhotoGrid grid;
+    private ListView reviewList;
+    private TextView message;
+    private TextView accessBar;
+    private boolean askedThisSession;
+    private LinearLayout movePanel;
+    private LinearLayout folderStrip;
+    private LinearLayout progressPanel;
+    private ProgressBar progressBar;
+    private TextView progressText;
+    private TextView reviewMove;
+    private LinearLayout snackbar;
+    private TextView snackbarText;
+    private final Runnable hideSnackbar = () -> snackbar.setVisibility(View.GONE);
+
+    @Override protected void onCreate(Bundle state) {
+        super.onCreate(state);
+        preferences = getPreferences(MODE_PRIVATE);
+        store = new FeatureStore(this);
+        repository = new AlbumRepository(this);
+        engine = new ClassifierEngine(getApplicationContext(), store);
+        thumbnails = new Thumbnails(this);
+        mover = new MediaMover(this, store, io, this);
         buildUi();
-        if (!getPreferences(MODE_PRIVATE).getBoolean("privacy_seen", false)) showPrivacyNotice();
-        if (hasMediaAccess()) scanAlbums();
-        else status.setText("사진·영상 접근 권한을 허용한 뒤 앨범을 검색하세요.");
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        if (hasMediaAccess() && !mover.isBusy() && !analysing && review == null) reload();
+        else refresh();
+    }
+
+    @Override protected void onDestroy() {
+        analysisRun.incrementAndGet();
+        analysis.execute(engine::close);
+        analysis.shutdown();
+        io.shutdown(); // Lets a running move finish and be journalled.
+        thumbnails.close();
+        super.onDestroy();
+    }
+
+    @Override public void onBackPressed() {
+        if (analysing) cancelAnalysis();
+        else if (review != null) closeReview();
+        else if (grid.selectedCount() > 0) grid.clearSelection();
+        else if (folderPath != null) openFolder(null);
+        else super.onBackPressed();
+    }
+
+    // ---- Permissions ----
+
+    private boolean granted(String permission) {
+        return checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private boolean hasMediaAccess() {
+        if (Build.VERSION.SDK_INT < 33) return granted(Manifest.permission.READ_EXTERNAL_STORAGE);
+        return granted(Manifest.permission.READ_MEDIA_IMAGES) || granted(Manifest.permission.READ_MEDIA_VIDEO)
+                || (Build.VERSION.SDK_INT >= 34 && granted(Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED));
+    }
+
+    /** Android 14+ also offers "selected photos only", which leaves the gallery almost empty. */
+    private boolean hasPartialAccess() {
+        return Build.VERSION.SDK_INT >= 34 && hasMediaAccess()
+                && !(granted(Manifest.permission.READ_MEDIA_IMAGES) && granted(Manifest.permission.READ_MEDIA_VIDEO));
+    }
+
+    private void requestMediaAccess() {
+        List<String> wanted = new ArrayList<>();
+        if (Build.VERSION.SDK_INT >= 33) {
+            wanted.add(Manifest.permission.READ_MEDIA_IMAGES);
+            wanted.add(Manifest.permission.READ_MEDIA_VIDEO);
+        } else {
+            wanted.add(Manifest.permission.READ_EXTERNAL_STORAGE);
+        }
+        if (Build.VERSION.SDK_INT >= 34) wanted.add(Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED);
+        wanted.add(Manifest.permission.ACCESS_MEDIA_LOCATION);
+        requestPermissions(wanted.toArray(new String[0]), REQUEST_MEDIA);
+    }
+
+    @Override public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(request, permissions, results);
+        if (hasMediaAccess()) reload();
+        else refresh();
+    }
+
+    /** With this system setting on, Android stops asking for approval on every move. */
+    private void offerQuickMove() {
+        if (Build.VERSION.SDK_INT < 31 || MediaStore.canManageMedia(this)
+                || preferences.getBoolean(PREF_QUICK_MOVE_ASKED, false)) return;
+        preferences.edit().putBoolean(PREF_QUICK_MOVE_ASKED, true).apply();
+        new AlertDialog.Builder(this)
+                .setTitle("확인창 없이 바로 이동할까요?")
+                .setMessage("Android 설정에서 '미디어 관리'를 허용하면 이동할 때마다 나오는 시스템 확인창이 사라집니다. 언제든 설정에서 끌 수 있습니다.")
+                .setPositiveButton("설정 열기", (dialog, which) -> openQuickMoveSettings())
+                .setNegativeButton("나중에", null)
+                .show();
+    }
+
+    private void openQuickMoveSettings() {
+        try {
+            startActivity(new Intent(Settings.ACTION_REQUEST_MANAGE_MEDIA, Uri.parse("package:" + getPackageName())));
+        } catch (ActivityNotFoundException error) {
+            toast("이 기기에서는 설정 화면을 열 수 없습니다.");
+        }
+    }
+
+    // ---- Library ----
+
+    private void reload() {
+        io.execute(() -> {
+            List<Album> found = repository.scan();
+            List<String> recent = store.recentDestinations();
+            runOnUiThread(() -> {
+                if (isDestroyed()) return;
+                albums.clear();
+                albums.addAll(found);
+                recentPaths = recent;
+                if (folderPath != null && album(folderPath) == null) folderPath = null;
+                showItems();
+                if (!analysing) prepareInBackground();
+            });
+        });
+    }
+
+    private void showItems() {
+        List<MediaItem> items = new ArrayList<>();
+        for (Album album : albums) {
+            if (folderPath == null || folderPath.equals(album.relativePath)) items.addAll(album.items);
+        }
+        items.sort(AlbumRepository.NEWEST_FIRST);
+        grid.setItems(items);
+    }
+
+    private void openFolder(String path) {
+        folderPath = path;
+        grid.clearSelection();
+        showItems();
+        grid.setSelection(0);
+    }
+
+    private Album album(String path) {
+        for (Album album : albums) if (album.relativePath.equals(path)) return album;
+        return null;
+    }
+
+    private void prepareInBackground() {
+        int run = analysisRun.incrementAndGet();
+        List<Album> targets = sortingTargets();
+        analysis.execute(() -> engine.prepare(targets, () -> analysisRun.get() != run));
+    }
+
+    // ---- Moving ----
+
+    /** Folders used for past moves first, then the ones with the newest pictures. */
+    private List<Album> destinations(List<MediaItem> items) {
+        boolean onlyVideos = true;
+        Set<String> origins = new HashSet<>();
+        for (MediaItem item : items) {
+            onlyVideos &= item.video;
+            origins.add(item.relativePath);
+        }
+        Set<Album> ordered = new LinkedHashSet<>();
+        for (String path : recentPaths) {
+            Album album = album(path);
+            if (album != null) ordered.add(album);
+        }
+        for (Album album : albums) if (!AlbumRepository.looksLikeInbox(album.relativePath)) ordered.add(album);
+        ordered.addAll(albums);
+        List<Album> result = new ArrayList<>();
+        for (Album album : ordered) {
+            boolean alreadyThere = origins.size() == 1 && origins.contains(album.relativePath);
+            if (!alreadyThere && AlbumRepository.canReceive(album.relativePath, onlyVideos)) result.add(album);
+        }
+        return result;
+    }
+
+    private void moveTo(List<MediaItem> items, String path) {
+        List<MediaMover.Plan> plans = new ArrayList<>();
+        for (MediaItem item : items) {
+            if (!item.relativePath.equals(path)) plans.add(new MediaMover.Plan(item.uri, item.relativePath, path));
+        }
+        startMove(plans);
+    }
+
+    private void startMove(List<MediaMover.Plan> plans) {
+        if (mover.isBusy()) return;
+        if (plans.isEmpty()) {
+            toast("이미 그 폴더에 있습니다.");
+        } else if (plans.size() > MediaMover.MAX_ITEMS) {
+            toast("Android 제한으로 한 번에 2,000개까지 이동할 수 있습니다.");
+        } else {
+            lastDestination = plans.get(0).to;
+            for (MediaMover.Plan plan : plans) if (!plan.to.equals(lastDestination)) lastDestination = null;
+            mover.move(plans);
+        }
+    }
+
+    private String lastDestination;
+
+    @Override public void onMoveFinished(int moved, int total, boolean undo) {
+        if (isDestroyed()) return;
+        String failed = moved < total ? " · " + (total - moved) + "개 실패" : "";
+        if (undo) {
+            showSnackbar(moved + "개를 원래 폴더로 되돌렸습니다" + failed, false);
+        } else {
+            String where = lastDestination == null ? "폴더별로 " : MediaItem.displayNameForPath(lastDestination) + " 폴더로 ";
+            showSnackbar(where + moved + "개 이동" + failed, moved > 0);
+            if (moved > 0) offerQuickMove();
+        }
+        review = null;
+        grid.clearSelection();
+        reload();
+    }
+
+    @Override public void onMoveCancelled() {
+        refresh();
+        toast("이동하지 않았습니다.");
+    }
+
+    private void undoLatest() {
+        if (mover.isBusy()) return;
+        List<FeatureStore.MoveRecord> records = store.latestUndoBatch();
+        if (records.isEmpty()) toast("되돌릴 이동이 없습니다.");
+        else mover.undo(records);
+    }
+
+    private void askNewFolder(Consumer<String> onPath) {
+        EditText input = new EditText(this);
+        input.setHint("폴더 이름");
+        input.setSingleLine(true);
+        FrameLayout frame = new FrameLayout(this);
+        frame.setPadding(dp(20), dp(8), dp(20), 0);
+        frame.addView(input);
+        new AlertDialog.Builder(this).setTitle("새 폴더").setView(frame)
+                .setPositiveButton("만들기", (dialog, which) -> {
+                    String name = input.getText().toString().replaceAll("[\\\\/:*?\"<>|\\p{Cntrl}]", " ")
+                            .replaceAll("^[. ]+|[. ]+$", "");
+                    if (name.isEmpty()) toast("폴더 이름을 입력하세요.");
+                    else onPath.accept("Pictures/" + name + "/");
+                })
+                .setNegativeButton("취소", null).show();
+        input.requestFocus();
+    }
+
+    // ---- Automatic sorting ----
+
+    private boolean usedForSorting(Album album) {
+        if (preferences.getStringSet(PREF_EXCLUDED, Set.of()).contains(album.relativePath)) return false;
+        return preferences.getStringSet(PREF_INCLUDED, Set.of()).contains(album.relativePath)
+                || !AlbumRepository.looksLikeInbox(album.relativePath);
+    }
+
+    /** Folders the user switched on against the app's own judgement. */
+    private Set<String> pinnedFolders() {
+        return new HashSet<>(preferences.getStringSet(PREF_INCLUDED, Set.of()));
+    }
+
+    private static boolean canBeSortingTarget(Album album) {
+        return album.items.size() >= ClassifierEngine.MIN_EXAMPLES
+                && AlbumRepository.canReceive(album.relativePath, false);
+    }
+
+    private List<Album> sortingTargets() {
+        List<Album> result = new ArrayList<>();
+        for (Album album : albums) if (canBeSortingTarget(album) && usedForSorting(album)) result.add(album);
+        return result;
+    }
+
+    private void chooseSortingFolders() {
+        List<Album> choices = new ArrayList<>();
+        for (Album album : albums) if (canBeSortingTarget(album)) choices.add(album);
+        String[] names = new String[choices.size()];
+        boolean[] checked = new boolean[choices.size()];
+        for (int i = 0; i < names.length; i++) {
+            names[i] = choices.get(i).name + " (" + choices.get(i).items.size() + ")";
+            checked[i] = usedForSorting(choices.get(i));
+        }
+        new AlertDialog.Builder(this).setTitle("자동 분류에 쓸 폴더")
+                .setMultiChoiceItems(names, checked, (dialog, which, value) -> checked[which] = value)
+                .setPositiveButton("적용", (dialog, which) -> {
+                    Set<String> included = new HashSet<>();
+                    Set<String> excluded = new HashSet<>();
+                    for (int i = 0; i < checked.length; i++) {
+                        String path = choices.get(i).relativePath;
+                        if (!checked[i]) excluded.add(path);
+                        else if (AlbumRepository.looksLikeInbox(path) || pinnedFolders().contains(path)) included.add(path);
+                    }
+                    preferences.edit().putStringSet(PREF_INCLUDED, included)
+                            .putStringSet(PREF_EXCLUDED, excluded).apply();
+                    prepareInBackground();
+                })
+                .setNegativeButton("취소", null).show();
+    }
+
+    private void sortAutomatically() {
+        List<MediaItem> items = grid.selectedItems();
+        List<Album> targets = sortingTargets();
+        Set<String> pinned = pinnedFolders();
+        if (targets.isEmpty()) {
+            toast("사진이 3장 이상 든 폴더가 있어야 자동으로 분류할 수 있습니다.");
+            return;
+        }
+        analyse("비슷한 폴더를 찾는 중…",
+                (cancelled, progress) -> engine.analyze(targets, pinned, items, cancelled, progress), this::openReview);
+    }
+
+    private interface Task<T> {
+        T run(BooleanSupplier cancelled, ClassifierEngine.Progress progress);
+    }
+
+    /** Runs a cancellable analysis with the progress panel; onDone is skipped when cancelled. */
+    private <T> void analyse(String label, Task<T> task, Consumer<T> onDone) {
+        int run = analysisRun.incrementAndGet();
+        analysing = true;
+        progressBar.setProgress(0);
+        progressText.setText(label);
+        refresh();
+        analysis.execute(() -> {
+            T result;
+            try {
+                result = task.run(() -> analysisRun.get() != run, (done, total) -> runOnUiThread(() -> {
+                    if (analysisRun.get() != run) return;
+                    progressBar.setMax(total);
+                    progressBar.setProgress(done);
+                    progressText.setText(label + "  " + done + "/" + total);
+                }));
+            } catch (RuntimeException error) {
+                android.util.Log.e("GalleryMata", "Analysis failed", error);
+                runOnUiThread(() -> {
+                    if (analysisRun.get() != run) return;
+                    cancelAnalysis();
+                    toast("분석하지 못했습니다. 다시 시도해 주세요.");
+                });
+                return;
+            }
+            runOnUiThread(() -> {
+                if (result == null || analysisRun.get() != run) return;
+                analysing = false;
+                refresh();
+                onDone.accept(result);
+            });
+        });
+    }
+
+    /** Read-only: shows how well sorting reproduces the folders the user already made. */
+    private void measureAccuracy() {
+        List<Album> targets = sortingTargets();
+        Set<String> pinned = pinnedFolders();
+        analyse("정확도를 재는 중…", (cancelled, progress) -> engine.measure(targets, pinned, cancelled, progress),
+                report -> new AlertDialog.Builder(this).setTitle("분류 정확도").setMessage(report)
+                        .setPositiveButton("닫기", null)
+                        .setNeutralButton("복사", (dialog, which) -> getSystemService(ClipboardManager.class)
+                                .setPrimaryClip(ClipData.newPlainText("분류 정확도", report)))
+                        .show());
+    }
+
+    private void cancelAnalysis() {
+        analysisRun.incrementAndGet();
+        analysing = false;
+        refresh();
+    }
+
+    private void openReview(List<ClassifierEngine.Suggestion> suggestions) {
+        review = new ReviewAdapter(this, thumbnails, suggestions, new ReviewAdapter.Listener() {
+            @Override public void onChanged() { if (review != null) refresh(); }
+            @Override public void onRetarget(List<ClassifierEngine.Suggestion> chosen) { retarget(chosen); }
+            @Override public void onUnsure(ClassifierEngine.Suggestion suggestion) {
+                List<ClassifierEngine.Suggestion> queue = review.unsure();
+                decide(queue, queue.indexOf(suggestion));
+            }
+        });
+        reviewList.setAdapter(review);
+        refresh();
+    }
+
+    private void retarget(List<ClassifierEngine.Suggestion> chosen) {
+        List<MediaItem> items = new ArrayList<>();
+        for (ClassifierEngine.Suggestion suggestion : chosen) items.add(suggestion.item);
+        retarget(chosen, items, () -> { });
+    }
+
+    private void assign(List<ClassifierEngine.Suggestion> chosen, Album album) {
+        for (ClassifierEngine.Suggestion suggestion : chosen) {
+            suggestion.target = album;
+            suggestion.level = AlbumClassifier.Level.HIGH;
+            suggestion.selected = true;
+        }
+        if (review != null) review.rebuild();
+    }
+
+    /** Shows one undecided picture with its likeliest folders, then moves on to the next. */
+    private void decide(List<ClassifierEngine.Suggestion> queue, int index) {
+        if (review == null || index < 0 || index >= queue.size()) return;
+        ClassifierEngine.Suggestion suggestion = queue.get(index);
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(16), dp(12), dp(16), 0);
+        ImageView picture = new ImageView(this);
+        picture.setContentDescription(suggestion.item.name);
+        thumbnails.largeInto(picture, suggestion.item);
+        content.addView(picture, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                Math.min(dp(320), getResources().getDisplayMetrics().heightPixels * 2 / 5)));
+        LinearLayout choices = new LinearLayout(this);
+        choices.setGravity(Gravity.CENTER);
+        choices.setPadding(0, dp(14), 0, 0);
+        content.addView(choices);
+
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("어디로 옮길까요?  " + (index + 1) + "/" + queue.size())
+                .setView(content)
+                .setPositiveButton("건너뛰기", (d, which) -> decide(queue, index + 1))
+                .setNegativeButton("그만", null)
+                .setNeutralButton("다른 폴더", (d, which) ->
+                        retarget(List.of(suggestion), List.of(suggestion.item), () -> decide(queue, index + 1)))
+                .create();
+        for (Album album : suggestion.candidates) {
+            ImageView cover = new ImageView(this);
+            cover.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            if (!album.items.isEmpty()) thumbnails.into(cover, album.items.get(0));
+            addFolderCard(choices, cover, album.name, v -> {
+                dialog.dismiss();
+                assign(List.of(suggestion), album);
+                decide(queue, index + 1);
+            });
+        }
+        dialog.show();
+    }
+
+    private void retarget(List<ClassifierEngine.Suggestion> chosen, List<MediaItem> items, Runnable then) {
+        Consumer<Album> apply = album -> {
+            assign(chosen, album);
+            then.run();
+        };
+        FolderPicker.show(this, chosen.size() + "개를 옮길 폴더", destinations(items), thumbnails,
+                () -> askNewFolder(path -> apply.accept(new Album(path, null))), apply);
+    }
+
+    private void closeReview() {
+        review = null;
+        reviewList.setAdapter(null);
+        refresh();
+    }
+
+    private void moveReviewed() {
+        List<MediaMover.Plan> plans = new ArrayList<>();
+        for (ClassifierEngine.Suggestion suggestion : review.selected()) {
+            if (!suggestion.item.relativePath.equals(suggestion.target.relativePath)) {
+                plans.add(new MediaMover.Plan(suggestion.item.uri, suggestion.item.relativePath,
+                        suggestion.target.relativePath));
+            }
+        }
+        startMove(plans);
+    }
+
+    // ---- Views ----
+
+    @Override public void onSelectionChanged() {
+        if (movePanel != null) refresh();
+    }
+
+    @Override public void onOpen(MediaItem item) {
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW).setDataAndType(item.uri, item.mimeType)
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION));
+        } catch (ActivityNotFoundException error) {
+            toast("이 파일을 열 수 있는 앱이 없습니다.");
+        }
+    }
+
+    private void refresh() {
+        int selected = grid.selectedCount();
+        boolean reviewing = review != null;
+        boolean selecting = selected > 0 && !reviewing;
+
+        Album folder = folderPath == null ? null : album(folderPath);
+        title.setText(reviewing ? "자동 분류 결과" : selecting ? selected + "개 선택"
+                : (folder == null ? "전체 사진" : folder.name) + " ▾");
+        title.setClickable(!reviewing && !selecting);
+        leftAction.setVisibility(reviewing || selecting ? View.VISIBLE : View.GONE);
+        rightAction.setText(selecting ? "전체" : "⋮");
+        rightAction.setContentDescription(selecting ? "전체 선택" : "메뉴");
+        rightAction.setVisibility(reviewing || analysing ? View.INVISIBLE : View.VISIBLE);
+
+        grid.setVisibility(reviewing ? View.GONE : View.VISIBLE);
+        grid.setEnabled(!analysing);
+        reviewList.setVisibility(reviewing ? View.VISIBLE : View.GONE);
+        boolean noAccess = !hasMediaAccess();
+        boolean partial = hasPartialAccess();
+        accessBar.setVisibility(partial && grid.getCount() > 0 && !reviewing ? View.VISIBLE : View.GONE);
+        message.setVisibility(!reviewing && (noAccess || grid.getCount() == 0) ? View.VISIBLE : View.GONE);
+        message.setText(noAccess || partial
+                ? "폴더를 모두 보려면 다음 창에서\n'모두 허용'을 골라 주세요.\n\n'제한된 액세스'나 '사진 선택'을 고르면\n직접 고른 사진만 보입니다.\n사진은 기기 밖으로 나가지 않습니다.\n\n▶ 눌러서 허용하기"
+                : "사진이 없습니다.");
+
+        boolean wasOpen = movePanel.getVisibility() == View.VISIBLE;
+        movePanel.setVisibility(selecting && !analysing ? View.VISIBLE : View.GONE);
+        if (selecting && !analysing) {
+            snackbar.setVisibility(View.GONE);
+            fillFolderStrip(!wasOpen);
+        }
+        progressPanel.setVisibility(analysing ? View.VISIBLE : View.GONE);
+        reviewMove.setVisibility(reviewing ? View.VISIBLE : View.GONE);
+        if (reviewing) {
+            int count = review.selected().size();
+            reviewMove.setText(count == 0 ? "옮길 사진을 선택하세요" : count + "개 이동");
+            reviewMove.setEnabled(count > 0);
+            reviewMove.setAlpha(count > 0 ? 1f : 0.5f);
+        }
+    }
+
+    private String stripKey = "";
+
+    private void fillFolderStrip(boolean scrollToStart) {
+        List<Album> all = destinations(grid.selectedItems());
+        List<Album> shown = all.subList(0, Math.min(RECENT_FOLDERS, all.size()));
+        StringBuilder key = new StringBuilder();
+        for (Album album : shown) key.append(album.relativePath).append(album.items.get(0).uri).append('\n');
+        if (scrollToStart) ((HorizontalScrollView) folderStrip.getParent()).scrollTo(0, 0);
+        if (key.toString().equals(stripKey) && folderStrip.getChildCount() > 0) return;
+        stripKey = key.toString();
+        folderStrip.removeAllViews();
+        for (Album album : shown) {
+            ImageView cover = new ImageView(this);
+            cover.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            thumbnails.into(cover, album.items.get(0));
+            addFolderCard(folderStrip, cover, album.name, v -> moveTo(grid.selectedItems(), album.relativePath));
+        }
+        TextView plus = new TextView(this);
+        plus.setText("+");
+        plus.setTextSize(30);
+        plus.setGravity(Gravity.CENTER);
+        plus.setTextColor(getColor(R.color.primary));
+        addFolderCard(folderStrip, plus, "새 폴더", v -> askNewFolder(path -> moveTo(grid.selectedItems(), path)));
+    }
+
+    private void addFolderCard(LinearLayout parent, View cover, String name, View.OnClickListener onClick) {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(5), 0, dp(5), 0);
+        cover.setBackground(rounded(R.color.placeholder, 14));
+        cover.setClipToOutline(true);
+        card.addView(cover, new LinearLayout.LayoutParams(dp(76), dp(76)));
+        TextView label = text(13, R.color.text_primary);
+        label.setText(name);
+        label.setGravity(Gravity.CENTER);
+        label.setSingleLine(true);
+        label.setEllipsize(TextUtils.TruncateAt.END);
+        label.setPadding(0, dp(4), 0, 0);
+        card.addView(label, new LinearLayout.LayoutParams(dp(76), ViewGroup.LayoutParams.WRAP_CONTENT));
+        card.setContentDescription(name + " 폴더로 이동");
+        card.setOnClickListener(onClick);
+        parent.addView(card);
     }
 
     private void buildUi() {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(getColor(com.gallerymata.app.R.color.background));
+        root.setBackgroundColor(getColor(R.color.background));
+        root.setOnApplyWindowInsetsListener((view, insets) -> {
+            if (Build.VERSION.SDK_INT >= 30) {
+                Insets bars = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                view.setPadding(bars.left, bars.top, bars.right, bars.bottom);
+            } else {
+                view.setPadding(insets.getSystemWindowInsetLeft(), insets.getSystemWindowInsetTop(),
+                        insets.getSystemWindowInsetRight(), insets.getSystemWindowInsetBottom());
+            }
+            return insets;
+        });
 
         LinearLayout header = new LinearLayout(this);
-        header.setOrientation(LinearLayout.VERTICAL);
-        header.setPadding(dp(20), dp(22), dp(20), dp(12));
-        TextView title = new TextView(this);
-        title.setText("Gallery Mata");
-        title.setTextSize(28);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setPadding(dp(8), dp(4), dp(8), dp(4));
+        leftAction = text(20, R.color.text_primary);
+        leftAction.setText("✕");
+        leftAction.setContentDescription("닫기");
+        leftAction.setGravity(Gravity.CENTER);
+        leftAction.setOnClickListener(v -> onBackPressed());
+        header.addView(leftAction, new LinearLayout.LayoutParams(dp(48), dp(48)));
+        title = text(22, R.color.text_primary);
         title.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-        title.setTextColor(getColor(com.gallerymata.app.R.color.primary));
-        header.addView(title);
-        TextView subtitle = new TextView(this);
-        subtitle.setText("내 앨범을 기준으로, 기기 안에서 먼저 분류합니다");
-        subtitle.setTextSize(14);
-        subtitle.setTextColor(getColor(com.gallerymata.app.R.color.text_secondary));
-        subtitle.setPadding(0, dp(4), 0, 0);
-        header.addView(subtitle);
+        title.setPadding(dp(10), dp(8), dp(10), dp(8));
+        title.setSingleLine(true);
+        title.setEllipsize(TextUtils.TruncateAt.END);
+        title.setOnClickListener(v -> {
+            List<Album> choices = new ArrayList<>();
+            choices.add(null);
+            choices.addAll(albums);
+            FolderPicker.show(this, "폴더", choices, thumbnails, null,
+                    album -> openFolder(album == null ? null : album.relativePath));
+        });
+        header.addView(title, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        rightAction = text(18, R.color.primary);
+        rightAction.setGravity(Gravity.CENTER);
+        rightAction.setOnClickListener(v -> {
+            if (grid.selectedCount() > 0) grid.toggleAll();
+            else showMenu();
+        });
+        header.addView(rightAction, new LinearLayout.LayoutParams(dp(56), dp(48)));
         root.addView(header);
 
-        HorizontalScrollView actionScroll = new HorizontalScrollView(this);
-        actionScroll.setHorizontalScrollBarEnabled(false);
-        LinearLayout actions = new LinearLayout(this);
-        actions.setOrientation(LinearLayout.HORIZONTAL);
-        actions.setPadding(dp(14), 0, dp(14), dp(8));
-        scanButton = actionButton("1. 앨범 검색", v -> ensurePermissionAndScan());
-        targetButton = actionButton("2. 기준 앨범", v -> showAlbumPicker(true));
-        sourceButton = actionButton("3. 미분류 위치", v -> showAlbumPicker(false));
-        analyzeButton = actionButton("4. 분석 시작", v -> analyze());
-        moveButton = actionButton("선택 이동", v -> moveSelected());
-        undoButton = actionButton("최근 이동 취소", v -> undoLatest());
-        actions.addView(scanButton);
-        actions.addView(targetButton);
-        actions.addView(sourceButton);
-        actions.addView(analyzeButton);
-        actions.addView(moveButton);
-        actions.addView(undoButton);
-        actionScroll.addView(actions);
-        root.addView(actionScroll);
+        accessBar = text(14, R.color.primary);
+        accessBar.setText("일부 사진만 보입니다 · 눌러서 '모두 허용'으로 바꾸기");
+        accessBar.setPadding(dp(18), dp(10), dp(18), dp(14));
+        accessBar.setOnClickListener(v -> askAccessAgain());
+        root.addView(accessBar);
 
-        selectionSummary = new TextView(this);
-        selectionSummary.setPadding(dp(20), dp(4), dp(20), dp(8));
-        selectionSummary.setTextSize(13);
-        selectionSummary.setTextColor(getColor(com.gallerymata.app.R.color.text_secondary));
-        selectionSummary.setText("기준 앨범과 미분류 위치를 선택하세요.");
-        root.addView(selectionSummary);
+        body = new FrameLayout(this);
+        grid = new PhotoGrid(this, thumbnails, preferences.getInt(PREF_COLUMNS, PhotoGrid.DEFAULT_COLUMNS), this);
+        body.addView(grid);
+        reviewList = new ListView(this);
+        reviewList.setDivider(null);
+        body.addView(reviewList);
+        message = text(16, R.color.text_secondary);
+        message.setGravity(Gravity.CENTER);
+        message.setPadding(dp(32), dp(32), dp(32), dp(32));
+        message.setOnClickListener(v -> { if (!hasMediaAccess() || hasPartialAccess()) askAccessAgain(); });
+        body.addView(message);
+        root.addView(body, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
 
-        status = new TextView(this);
-        status.setPadding(dp(20), dp(10), dp(20), dp(10));
-        status.setTextSize(14);
-        status.setTextColor(getColor(com.gallerymata.app.R.color.text_primary));
-        status.setBackgroundColor(getColor(com.gallerymata.app.R.color.surface));
-        root.addView(status);
-
-        progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
-        progress.setMax(100);
-        progress.setVisibility(View.GONE);
-        root.addView(progress, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(5)));
-
-        resultSummary = new TextView(this);
-        resultSummary.setPadding(dp(20), dp(10), dp(20), dp(6));
-        resultSummary.setTextSize(13);
-        resultSummary.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-        resultSummary.setTextColor(getColor(com.gallerymata.app.R.color.text_primary));
-        resultSummary.setText("분석 결과가 여기에 표시됩니다.");
-        root.addView(resultSummary);
-
-        resultList = new ListView(this);
-        resultList.setDividerHeight(1);
-        resultList.setBackgroundColor(getColor(com.gallerymata.app.R.color.surface));
-        root.addView(resultList, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-
-        TextView footer = new TextView(this);
-        footer.setText("체크된 항목만 이동합니다 · 낮은 확신의 결과는 기본 해제됩니다");
-        footer.setTextSize(12);
-        footer.setGravity(Gravity.CENTER);
-        footer.setTextColor(getColor(com.gallerymata.app.R.color.text_secondary));
-        footer.setPadding(dp(10), dp(10), dp(10), dp(14));
-        root.addView(footer);
+        buildMovePanel(root);
+        buildProgressPanel(root);
+        reviewMove = primaryButton(v -> moveReviewed());
+        root.addView(reviewMove, buttonParams());
+        buildSnackbar(root);
         setContentView(root);
-        updateButtons(false);
+        refresh();
     }
 
-    private Button actionButton(String label, View.OnClickListener listener) {
-        Button button = new Button(this);
-        button.setText(label);
-        button.setAllCaps(false);
-        button.setTextSize(13);
-        button.setOnClickListener(listener);
+    @Override public void onColumnsChanged(int columns) {
+        preferences.edit().putInt(PREF_COLUMNS, columns).apply();
+    }
+
+    private void buildMovePanel(LinearLayout root) {
+        movePanel = new LinearLayout(this);
+        movePanel.setOrientation(LinearLayout.VERTICAL);
+        movePanel.setBackgroundColor(getColor(R.color.surface));
+        movePanel.setElevation(dp(8));
+        LinearLayout heading = new LinearLayout(this);
+        heading.setGravity(Gravity.CENTER_VERTICAL);
+        heading.setPadding(dp(16), dp(4), dp(4), 0);
+        TextView label = text(14, R.color.text_secondary);
+        label.setText("최근 폴더로 이동");
+        heading.addView(label, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        TextView all = text(14, R.color.primary);
+        all.setText("모든 폴더");
+        all.setGravity(Gravity.CENTER);
+        all.setPadding(dp(12), 0, dp(12), 0);
+        all.setOnClickListener(v -> {
+            List<MediaItem> items = grid.selectedItems();
+            FolderPicker.show(this, items.size() + "개를 옮길 폴더", destinations(items), thumbnails,
+                    () -> askNewFolder(path -> moveTo(items, path)), album -> moveTo(items, album.relativePath));
+        });
+        heading.addView(all, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(44)));
+        movePanel.addView(heading);
+        HorizontalScrollView scroll = new HorizontalScrollView(this);
+        scroll.setHorizontalScrollBarEnabled(false);
+        scroll.setClipToPadding(false);
+        scroll.setPadding(dp(11), 0, dp(11), 0);
+        folderStrip = new LinearLayout(this);
+        scroll.addView(folderStrip);
+        movePanel.addView(scroll);
+        TextView auto = primaryButton(v -> sortAutomatically());
+        auto.setText("비슷한 폴더로 자동 분류");
+        movePanel.addView(auto, buttonParams());
+        root.addView(movePanel);
+    }
+
+    private void buildProgressPanel(LinearLayout root) {
+        progressPanel = new LinearLayout(this);
+        progressPanel.setKeepScreenOn(true); // Applies only while the panel is visible.
+        progressPanel.setOrientation(LinearLayout.VERTICAL);
+        progressPanel.setPadding(dp(16), dp(12), dp(16), dp(8));
+        progressPanel.setBackgroundColor(getColor(R.color.surface));
+        progressText = text(14, R.color.text_primary);
+        progressPanel.addView(progressText);
+        progressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        progressPanel.addView(progressBar);
+        TextView cancel = text(15, R.color.primary);
+        cancel.setText("취소");
+        cancel.setGravity(Gravity.CENTER);
+        cancel.setOnClickListener(v -> cancelAnalysis());
+        progressPanel.addView(cancel, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(44)));
+        root.addView(progressPanel);
+    }
+
+    private void buildSnackbar(LinearLayout root) {
+        snackbar = new LinearLayout(this);
+        snackbar.setGravity(Gravity.CENTER_VERTICAL);
+        snackbar.setPadding(dp(16), 0, dp(4), 0);
+        snackbar.setBackground(rounded(R.color.text_primary, 12));
+        snackbarText = text(14, R.color.surface);
+        snackbar.addView(snackbarText, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        TextView undo = text(14, R.color.accent);
+        undo.setText("실행취소");
+        undo.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        undo.setGravity(Gravity.CENTER);
+        undo.setPadding(dp(14), 0, dp(14), 0);
+        undo.setOnClickListener(v -> undoLatest());
+        snackbar.addView(undo, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(48)));
+        snackbar.setVisibility(View.GONE);
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, dp(48));
-        params.setMargins(dp(4), 0, dp(4), 0);
-        button.setLayoutParams(params);
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        params.setMargins(dp(12), dp(8), dp(12), dp(8));
+        root.addView(snackbar, params);
+    }
+
+    private void showSnackbar(String text, boolean canUndo) {
+        snackbarText.setText(text);
+        snackbar.getChildAt(1).setVisibility(canUndo ? View.VISIBLE : View.GONE);
+        snackbar.setMinimumHeight(dp(48));
+        snackbar.setVisibility(View.VISIBLE);
+        snackbar.removeCallbacks(hideSnackbar);
+        snackbar.postDelayed(hideSnackbar, 8000);
+    }
+
+    private void showMenu() {
+        Map<String, Runnable> actions = new LinkedHashMap<>();
+        actions.put("최근 이동 되돌리기", this::undoLatest);
+        actions.put("자동 분류에 쓸 폴더", this::chooseSortingFolders);
+        actions.put("분류 정확도 확인", this::measureAccuracy);
+        if (Build.VERSION.SDK_INT >= 31) actions.put("이동 확인창 설정", this::openQuickMoveSettings);
+        String[] names = actions.keySet().toArray(new String[0]);
+        new AlertDialog.Builder(this)
+                .setItems(names, (dialog, which) -> actions.get(names[which]).run()).show();
+    }
+
+    /** The system prompt can stop appearing, so a second attempt goes to the settings page. */
+    private void askAccessAgain() {
+        if (!askedThisSession) {
+            askedThisSession = true;
+            requestMediaAccess();
+            return;
+        }
+        toast("권한 → 사진 및 동영상 → 항상 모두 허용");
+        startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.parse("package:" + getPackageName())));
+    }
+
+    private TextView text(int size, int color) {
+        TextView view = new TextView(this);
+        view.setTextSize(size);
+        view.setTextColor(getColor(color));
+        return view;
+    }
+
+    private TextView primaryButton(View.OnClickListener onClick) {
+        TextView button = text(16, R.color.surface);
+        button.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        button.setGravity(Gravity.CENTER);
+        button.setBackground(rounded(R.color.primary, 14));
+        button.setOnClickListener(onClick);
         return button;
     }
 
-    private void showPrivacyNotice() {
-        new AlertDialog.Builder(this)
-                .setTitle("사진은 기기 밖으로 나가지 않습니다")
-                .setMessage("Gallery Mata는 앨범의 기존 사진과 미분류 파일을 기기에서 분석합니다. 서버 전송과 인터넷 권한이 없으며, 실제 이동 전에는 항상 목록과 Android 시스템 확인 화면을 보여줍니다.")
-                .setPositiveButton("확인", (dialog, which) -> getPreferences(MODE_PRIVATE)
-                        .edit().putBoolean("privacy_seen", true).apply())
-                .setCancelable(false)
-                .show();
+    private LinearLayout.LayoutParams buttonParams() {
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(50));
+        params.setMargins(dp(16), dp(12), dp(16), dp(10));
+        return params;
     }
 
-    private boolean hasMediaAccess() {
-        if (Build.VERSION.SDK_INT >= 33) {
-            boolean full = checkSelfPermission(Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED
-                    || checkSelfPermission(Manifest.permission.READ_MEDIA_VIDEO) == PackageManager.PERMISSION_GRANTED;
-            boolean partial = Build.VERSION.SDK_INT >= 34
-                    && checkSelfPermission(Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED) == PackageManager.PERMISSION_GRANTED;
-            return full || partial;
-        }
-        return checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED;
+    private GradientDrawable rounded(int color, int radius) {
+        GradientDrawable shape = new GradientDrawable();
+        shape.setColor(getColor(color));
+        shape.setCornerRadius(dp(radius));
+        return shape;
     }
 
-    private void ensurePermissionAndScan() {
-        if (hasMediaAccess()) {
-            scanAlbums();
-            return;
-        }
-        if (Build.VERSION.SDK_INT >= 34) {
-            requestPermissions(new String[]{Manifest.permission.READ_MEDIA_IMAGES,
-                    Manifest.permission.READ_MEDIA_VIDEO,
-                    Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED}, REQUEST_MEDIA);
-        } else if (Build.VERSION.SDK_INT >= 33) {
-            requestPermissions(new String[]{Manifest.permission.READ_MEDIA_IMAGES,
-                    Manifest.permission.READ_MEDIA_VIDEO}, REQUEST_MEDIA);
-        } else {
-            requestPermissions(new String[]{Manifest.permission.READ_EXTERNAL_STORAGE}, REQUEST_MEDIA);
-        }
+    @Override protected void onActivityResult(int request, int result, Intent data) {
+        super.onActivityResult(request, result, data);
+        mover.onActivityResult(request, result);
     }
 
-    @Override public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
-        if (requestCode == REQUEST_MEDIA) {
-            if (hasMediaAccess()) scanAlbums();
-            else status.setText("접근이 거부되었습니다. 전체 자동 분류에는 사진·영상 접근 권한이 필요합니다.");
-        }
-    }
+    private int dp(int value) { return Math.round(value * getResources().getDisplayMetrics().density); }
 
-    private void scanAlbums() {
-        setBusy(true, "앨범을 검색하고 있습니다…");
-        worker.submit(() -> {
-            List<Album> found = albumRepository.scan();
-            runOnUiThread(() -> {
-                albums.clear();
-                albums.addAll(found);
-                targetPaths.retainAll(pathsOf(found));
-                sourcePaths.retainAll(pathsOf(found));
-                if (sourcePaths.isEmpty()) {
-                    for (Album album : albums) if (AlbumRepository.looksLikeSource(album)) sourcePaths.add(album.relativePath);
-                }
-                if (targetPaths.isEmpty()) {
-                    int selected = 0;
-                    for (Album album : albums) {
-                        if (!AlbumRepository.looksLikeSource(album) && album.items.size() >= 5 && selected < 8) {
-                            targetPaths.add(album.relativePath);
-                            selected++;
-                        }
-                    }
-                }
-                status.setText(found.isEmpty()
-                        ? "접근 가능한 로컬 앨범을 찾지 못했습니다. 권한 범위를 확인하세요."
-                        : "로컬 앨범 " + found.size() + "개를 찾았습니다. 기준과 미분류 위치를 확인하세요.");
-                updateSelectionSummary();
-                setBusy(false, null);
-            });
-        });
-    }
-
-    private Set<String> pathsOf(List<Album> values) {
-        Set<String> result = new HashSet<>();
-        for (Album album : values) result.add(album.relativePath);
-        return result;
-    }
-
-    private void showAlbumPicker(boolean targets) {
-        if (albums.isEmpty()) {
-            toast("먼저 앨범을 검색하세요.");
-            return;
-        }
-        List<Album> choices = new ArrayList<>();
-        for (Album album : albums) {
-            if (!targets || album.items.size() >= 3) choices.add(album);
-        }
-        String[] labels = new String[choices.size()];
-        boolean[] checked = new boolean[choices.size()];
-        Set<String> selected = targets ? targetPaths : sourcePaths;
-        for (int i = 0; i < choices.size(); i++) {
-            labels[i] = choices.get(i).label();
-            checked[i] = selected.contains(choices.get(i).relativePath);
-        }
-        new AlertDialog.Builder(this)
-                .setTitle(targets ? "분류 기준 앨범" : "미분류 파일이 있는 위치")
-                .setMultiChoiceItems(labels, checked, (dialog, which, value) -> checked[which] = value)
-                .setPositiveButton("적용", (dialog, which) -> {
-                    selected.clear();
-                    for (int i = 0; i < choices.size(); i++) if (checked[i]) selected.add(choices.get(i).relativePath);
-                    if (!disjointSelections()) {
-                        toast("같은 앨범을 기준과 미분류 위치로 동시에 사용할 수 없습니다.");
-                        if (targets) targetPaths.removeAll(sourcePaths); else sourcePaths.removeAll(targetPaths);
-                    }
-                    updateSelectionSummary();
-                })
-                .setNegativeButton("취소", null)
-                .show();
-    }
-
-    private boolean disjointSelections() {
-        for (String path : targetPaths) if (sourcePaths.contains(path)) return false;
-        return true;
-    }
-
-    private void updateSelectionSummary() {
-        int sourceItems = 0;
-        for (Album album : albums) if (sourcePaths.contains(album.relativePath)) sourceItems += album.items.size();
-        selectionSummary.setText("기준 " + targetPaths.size() + "개 앨범 · 미분류 "
-                + sourcePaths.size() + "개 위치, " + sourceItems + "개 파일");
-        updateButtons(false);
-    }
-
-    private List<Album> selectedAlbums(Set<String> paths) {
-        List<Album> result = new ArrayList<>();
-        for (Album album : albums) if (paths.contains(album.relativePath)) result.add(album);
-        return result;
-    }
-
-    private void analyze() {
-        List<Album> targets = selectedAlbums(targetPaths);
-        List<Album> sources = selectedAlbums(sourcePaths);
-        if (targets.isEmpty() || sources.isEmpty()) {
-            toast("기준 앨범과 미분류 위치를 각각 하나 이상 선택하세요.");
-            return;
-        }
-        if (!disjointSelections()) {
-            toast("기준과 미분류 위치가 겹칩니다.");
-            return;
-        }
-        setBusy(true, "오프라인 분석을 준비하고 있습니다…");
-        progress.setProgress(0);
-        worker.submit(() -> {
-            try (FeatureExtractor extractor = new FeatureExtractor(this)) {
-                ClassifierEngine engine = new ClassifierEngine(featureStore, extractor);
-                List<ClassifierEngine.Suggestion> found = engine.analyze(targets, sources,
-                        (done, total, message) -> runOnUiThread(() -> {
-                            progress.setProgress(total == 0 ? 0 : Math.round(done * 100f / total));
-                            status.setText(message + "  " + done + "/" + total);
-                        }));
-                runOnUiThread(() -> showResults(found, targets));
-            } catch (Exception error) {
-                runOnUiThread(() -> {
-                    setBusy(false, null);
-                    status.setText("분석 실패: " + safeMessage(error));
-                });
-            }
-        });
-    }
-
-    private void showResults(List<ClassifierEngine.Suggestion> found, List<Album> targets) {
-        suggestions = found;
-        resultAdapter = new ResultAdapter(this, suggestions, targets, thumbnailWorker);
-        resultList.setAdapter(resultAdapter);
-        int high = 0;
-        for (ClassifierEngine.Suggestion suggestion : found) if (suggestion.selected) high++;
-        resultSummary.setText("분류 제안 " + found.size() + "개 · 높은 확신 자동 선택 " + high + "개");
-        status.setText(found.isEmpty() ? "분류할 파일이 없습니다." : "분석이 끝났습니다. 앨범과 체크 상태를 검토하세요.");
-        setBusy(false, null);
-    }
-
-    private void moveSelected() {
-        if (resultAdapter == null) {
-            toast("먼저 분석을 실행하세요.");
-            return;
-        }
-        List<ClassifierEngine.Suggestion> selected = resultAdapter.selected();
-        if (selected.isEmpty()) {
-            toast("이동할 항목을 체크하세요.");
-            return;
-        }
-        if (selected.size() > 2000) {
-            toast("Android 제한에 따라 한 번에 2,000개 이하만 이동할 수 있습니다.");
-            return;
-        }
-        List<MovePlan> plans = new ArrayList<>();
-        for (ClassifierEngine.Suggestion suggestion : selected) {
-            if (!suggestion.item.relativePath.equals(suggestion.target.relativePath)) {
-                plans.add(new MovePlan(suggestion.item.uri, suggestion.item.relativePath,
-                        suggestion.target.relativePath, suggestion.item.name));
-            }
-        }
-        if (plans.isEmpty()) {
-            toast("이미 선택한 앨범에 있는 항목뿐입니다.");
-            return;
-        }
-        new AlertDialog.Builder(this)
-                .setTitle(plans.size() + "개 파일을 이동할까요?")
-                .setMessage("Android 시스템 승인 후 실제 저장 위치가 변경됩니다. 최근 이동은 앱에서 되돌릴 수 있습니다.")
-                .setPositiveButton("시스템 승인으로 이동", (dialog, which) -> beginMove(plans, -1))
-                .setNegativeButton("취소", null)
-                .show();
-    }
-
-    private void undoLatest() {
-        worker.submit(() -> {
-            List<FeatureStore.MoveRecord> records = featureStore.latestUndoBatch();
-            runOnUiThread(() -> {
-                if (records.isEmpty()) {
-                    toast("되돌릴 이동 기록이 없습니다.");
-                    return;
-                }
-                List<MovePlan> plans = new ArrayList<>();
-                for (FeatureStore.MoveRecord record : records) {
-                    plans.add(new MovePlan(Uri.parse(record.uri), record.newPath, record.oldPath, record.uri));
-                }
-                new AlertDialog.Builder(this)
-                        .setTitle("최근 이동 " + plans.size() + "개를 되돌릴까요?")
-                        .setMessage("원래 폴더로 되돌립니다. Android 시스템 승인이 다시 표시될 수 있습니다.")
-                        .setPositiveButton("되돌리기", (dialog, which) -> beginMove(plans, records.get(0).batchId))
-                        .setNegativeButton("취소", null)
-                        .show();
-            });
-        });
-    }
-
-    private void beginMove(List<MovePlan> plans, long undoBatch) {
-        pendingPlans = plans;
-        pendingUndoBatch = undoBatch;
-        activeMoveBatch = undoBatch < 0 ? featureStore.nextBatchId() : -1;
-        moveSuccessCount = 0;
-        api29Index = 0;
-        setBusy(true, "시스템 이동 권한을 요청합니다…");
-        if (Build.VERSION.SDK_INT >= 30) {
-            try {
-                List<Uri> uris = new ArrayList<>();
-                for (MovePlan plan : plans) uris.add(plan.uri);
-                PendingIntent request = MediaStore.createWriteRequest(getContentResolver(), uris);
-                startIntentSenderForResult(request.getIntentSender(), REQUEST_WRITE_BATCH,
-                        null, 0, 0, 0);
-            } catch (Exception error) {
-                setBusy(false, null);
-                status.setText("이동 권한 요청 실패: " + safeMessage(error));
-            }
-        } else {
-            applyNextApi29(false);
-        }
-    }
-
-    @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
-        super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode == REQUEST_WRITE_BATCH) {
-            if (resultCode == RESULT_OK) performBatchMove();
-            else cancelPendingMove("사용자가 이동 승인을 취소했습니다.");
-        } else if (requestCode == REQUEST_WRITE_SINGLE) {
-            if (resultCode == RESULT_OK) applyNextApi29(true);
-            else {
-                api29Index++;
-                applyNextApi29(false);
-            }
-        }
-    }
-
-    private void performBatchMove() {
-        worker.submit(() -> {
-            for (MovePlan plan : pendingPlans) {
-                try {
-                    if (applyMove(plan) > 0) moveSuccessCount++;
-                } catch (Exception ignored) { }
-            }
-            finishMove();
-        });
-    }
-
-    private void applyNextApi29(boolean permissionGranted) {
-        if (api29Index >= pendingPlans.size()) {
-            worker.submit(this::finishMove);
-            return;
-        }
-        MovePlan plan = pendingPlans.get(api29Index);
-        worker.submit(() -> {
-            try {
-                if (applyMove(plan) > 0) moveSuccessCount++;
-                api29Index++;
-                runOnUiThread(() -> applyNextApi29(false));
-            } catch (RecoverableSecurityException recoverable) {
-                if (permissionGranted) {
-                    api29Index++;
-                    runOnUiThread(() -> applyNextApi29(false));
-                    return;
-                }
-                runOnUiThread(() -> {
-                    try {
-                        startIntentSenderForResult(recoverable.getUserAction().getActionIntent().getIntentSender(),
-                                REQUEST_WRITE_SINGLE, null, 0, 0, 0);
-                    } catch (IntentSender.SendIntentException error) {
-                        api29Index++;
-                        applyNextApi29(false);
-                    }
-                });
-            } catch (Exception ignored) {
-                api29Index++;
-                runOnUiThread(() -> applyNextApi29(false));
-            }
-        });
-    }
-
-    private int applyMove(MovePlan plan) {
-        ContentValues values = new ContentValues();
-        values.put(MediaStore.MediaColumns.RELATIVE_PATH, MediaItem.normalizePath(plan.destinationPath));
-        int changed = getContentResolver().update(plan.uri, values, null, null);
-        if (changed > 0 && pendingUndoBatch < 0) {
-            featureStore.recordMove(activeMoveBatch, plan.uri.toString(), plan.oldPath, plan.destinationPath);
-        }
-        return changed;
-    }
-
-    private void finishMove() {
-        int total = pendingPlans.size();
-        if (pendingUndoBatch >= 0 && moveSuccessCount == total) featureStore.markBatchUndone(pendingUndoBatch);
-        runOnUiThread(() -> {
-            status.setText((pendingUndoBatch >= 0 ? "되돌리기" : "이동") + " 완료 · "
-                    + moveSuccessCount + "/" + total + "개 처리");
-            resultList.setAdapter(null);
-            resultAdapter = null;
-            suggestions.clear();
-            resultSummary.setText("앨범을 다시 검색해 변경 결과를 확인하세요.");
-            pendingPlans = new ArrayList<>();
-            pendingUndoBatch = -1;
-            setBusy(false, null);
-            scanAlbums();
-        });
-    }
-
-    private void cancelPendingMove(String message) {
-        pendingPlans = new ArrayList<>();
-        pendingUndoBatch = -1;
-        setBusy(false, null);
-        status.setText(message);
-    }
-
-    private void setBusy(boolean busy, String message) {
-        progress.setVisibility(busy ? View.VISIBLE : View.GONE);
-        if (message != null) status.setText(message);
-        scanButton.setEnabled(!busy);
-        targetButton.setEnabled(!busy && !albums.isEmpty());
-        sourceButton.setEnabled(!busy && !albums.isEmpty());
-        analyzeButton.setEnabled(!busy && !targetPaths.isEmpty() && !sourcePaths.isEmpty());
-        moveButton.setEnabled(!busy && resultAdapter != null);
-        undoButton.setEnabled(!busy);
-    }
-
-    private void updateButtons(boolean ignored) {
-        setBusy(false, null);
-    }
-
-    private int dp(int value) {
-        return Math.round(value * getResources().getDisplayMetrics().density);
-    }
-
-    private void toast(String message) {
-        Toast.makeText(this, message, Toast.LENGTH_SHORT).show();
-    }
-
-    private static String safeMessage(Throwable error) {
-        String message = error.getMessage();
-        return message == null || message.trim().isEmpty() ? error.getClass().getSimpleName() : message;
-    }
-
-    @Override protected void onDestroy() {
-        worker.shutdownNow();
-        thumbnailWorker.shutdownNow();
-        featureStore.close();
-        super.onDestroy();
-    }
-
-    private static final class MovePlan {
-        final Uri uri;
-        final String oldPath;
-        final String destinationPath;
-        final String label;
-
-        MovePlan(Uri uri, String oldPath, String destinationPath, String label) {
-            this.uri = uri;
-            this.oldPath = oldPath;
-            this.destinationPath = destinationPath;
-            this.label = label;
-        }
-    }
+    private void toast(String text) { Toast.makeText(this, text, Toast.LENGTH_SHORT).show(); }
 }
