@@ -65,6 +65,7 @@ public final class MainActivity extends Activity implements MediaMover.Listener,
     private ClassifierEngine engine;
     private MediaMover mover;
     private Thumbnails thumbnails;
+    private static final String PREF_COLUMNS = "grid_columns";
     private SharedPreferences preferences;
 
     private String folderPath; // null shows every folder
@@ -683,7 +684,7 @@ public final class MainActivity extends Activity implements MediaMover.Listener,
         root.addView(accessBar);
 
         body = new FrameLayout(this);
-        grid = new PhotoGrid(this, thumbnails, this);
+        grid = new PhotoGrid(this, thumbnails, preferences.getInt(PREF_COLUMNS, PhotoGrid.DEFAULT_COLUMNS), this);
         body.addView(grid);
         reviewList = new ListView(this);
         reviewList.setDivider(null);
@@ -702,6 +703,10 @@ public final class MainActivity extends Activity implements MediaMover.Listener,
         buildSnackbar(root);
         setContentView(root);
         refresh();
+    }
+
+    @Override public void onColumnsChanged(int columns) {
+        preferences.edit().putInt(PREF_COLUMNS, columns).apply();
     }
 
     private void buildMovePanel(LinearLayout root) {

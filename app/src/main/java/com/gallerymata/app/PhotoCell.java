@@ -40,8 +40,11 @@ final class PhotoCell extends FrameLayout {
                 Gravity.BOTTOM | Gravity.END));
     }
 
-    void bind(MediaItem item, Mark mark, Thumbnails thumbnails) {
-        thumbnails.into(image, item);
+    void bind(MediaItem item, Mark mark, Thumbnails thumbnails) { bind(item, mark, thumbnails, false); }
+
+    void bind(MediaItem item, Mark mark, Thumbnails thumbnails, boolean sharp) {
+        if (sharp) thumbnails.mediumInto(image, item);
+        else thumbnails.into(image, item);
         long seconds = item.durationMs / 1000;
         duration.setText(item.video ? String.format(java.util.Locale.ROOT, "▶ %d:%02d", seconds / 60, seconds % 60) : "");
         badge.setVisibility(mark == Mark.HIDDEN ? GONE : VISIBLE);
