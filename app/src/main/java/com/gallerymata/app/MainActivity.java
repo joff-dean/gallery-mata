@@ -233,11 +233,7 @@ public final class MainActivity extends Activity implements MediaMover.Listener,
     /** Folders used for past moves first, then the ones with the newest pictures. */
     private List<Album> destinations(List<MediaItem> items) {
         boolean onlyVideos = true;
-        Set<String> origins = new HashSet<>();
-        for (MediaItem item : items) {
-            onlyVideos &= item.video;
-            origins.add(item.relativePath);
-        }
+        for (MediaItem item : items) onlyVideos &= item.video;
         Set<Album> ordered = new LinkedHashSet<>();
         for (String path : recentPaths) {
             Album album = album(path);
@@ -247,10 +243,19 @@ public final class MainActivity extends Activity implements MediaMover.Listener,
         ordered.addAll(albums);
         List<Album> result = new ArrayList<>();
         for (Album album : ordered) {
-            boolean alreadyThere = origins.size() == 1 && origins.contains(album.relativePath);
-            if (!alreadyThere && AlbumRepository.canReceive(album.relativePath, onlyVideos)) result.add(album);
+            if (AlbumRepository.canReceive(album.relativePath, onlyVideos)) result.add(album);
         }
         return result;
+    }
+
+    /** The folder all of these files are in, or null when they come from several. */
+    private static String currentFolder(List<MediaItem> items) {
+        String path = null;
+        for (MediaItem item : items) {
+            if (path != null && !path.equals(item.relativePath)) return null;
+            path = item.relativePath;
+        }
+        return path;
     }
 
     private void moveTo(List<MediaItem> items, String path) {
@@ -510,7 +515,7 @@ public final class MainActivity extends Activity implements MediaMover.Listener,
             assign(chosen, album);
             then.run();
         };
-        FolderPicker.show(this, chosen.size() + "개를 옮길 폴더", destinations(items), thumbnails,
+        FolderPicker.show(this, chosen.size() + "개를 옮길 폴더", destinations(items), currentFolder(items), thumbnails,
                 () -> askNewFolder(path -> apply.accept(new Album(path, null))), apply);
     }
 
@@ -552,7 +557,7 @@ public final class MainActivity extends Activity implements MediaMover.Listener,
         boolean selecting = selected > 0 && !reviewing;
 
         Album folder = folderPath == null ? null : album(folderPath);
-        title.setText(reviewing ? "자동 분류 결과" : selecting ? selected + "개 선택"
+        title.setText(reviewing ? "자동 분류 결과" : selecting ? selectionTitle(selected)
                 : (folder == null ? "전체 사진" : folder.name) + " ▾");
         title.setClickable(!reviewing && !selecting);
         leftAction.setVisibility(reviewing || selecting ? View.VISIBLE : View.GONE);
@@ -587,12 +592,18 @@ public final class MainActivity extends Activity implements MediaMover.Listener,
         }
     }
 
+    private String selectionTitle(int count) {
+        Album current = album(currentFolder(grid.selectedItems()));
+        return count + "개 선택" + (current == null ? "" : " · " + current.name);
+    }
+
     private String stripKey = "";
 
     private void fillFolderStrip(boolean scrollToStart) {
         List<Album> all = destinations(grid.selectedItems());
         List<Album> shown = all.subList(0, Math.min(RECENT_FOLDERS, all.size()));
-        StringBuilder key = new StringBuilder();
+        String current = currentFolder(grid.selectedItems());
+        StringBuilder key = new StringBuilder(current == null ? "" : current).append('\n');
         for (Album album : shown) key.append(album.relativePath).append(album.items.get(0).uri).append('\n');
         if (scrollToStart) ((HorizontalScrollView) folderStrip.getParent()).scrollTo(0, 0);
         if (key.toString().equals(stripKey) && folderStrip.getChildCount() > 0) return;
@@ -602,7 +613,15 @@ public final class MainActivity extends Activity implements MediaMover.Listener,
             ImageView cover = new ImageView(this);
             cover.setScaleType(ImageView.ScaleType.CENTER_CROP);
             thumbnails.into(cover, album.items.get(0));
-            addFolderCard(folderStrip, cover, album.name, v -> moveTo(grid.selectedItems(), album.relativePath));
+            // Shown rather than hidden: a folder that silently disappears looks like a bug.
+            if (album.relativePath.equals(current)) {
+                addFolderCard(folderStrip, currentCover(cover), album.name,
+                        v -> toast("선택한 사진은 이미 '" + album.name + "' 폴더에 있습니다."))
+                        .setContentDescription(album.name + ", 현재 폴더");
+            } else {
+                addFolderCard(folderStrip, cover, album.name,
+                        v -> moveTo(grid.selectedItems(), album.relativePath));
+            }
         }
         TextView plus = new TextView(this);
         plus.setText("+");
@@ -612,7 +631,22 @@ public final class MainActivity extends Activity implements MediaMover.Listener,
         addFolderCard(folderStrip, plus, "새 폴더", v -> askNewFolder(path -> moveTo(grid.selectedItems(), path)));
     }
 
-    private void addFolderCard(LinearLayout parent, View cover, String name, View.OnClickListener onClick) {
+    private View currentCover(ImageView cover) {
+        FrameLayout frame = new FrameLayout(this);
+        frame.addView(cover, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        TextView note = new TextView(this);
+        note.setText("현재 폴더");
+        note.setTextSize(13);
+        note.setTextColor(0xFFFFFFFF);
+        note.setGravity(Gravity.CENTER);
+        note.setBackgroundColor(0x99000000);
+        frame.addView(note, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        return frame;
+    }
+
+    private LinearLayout addFolderCard(LinearLayout parent, View cover, String name, View.OnClickListener onClick) {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setPadding(dp(5), 0, dp(5), 0);
@@ -629,6 +663,7 @@ public final class MainActivity extends Activity implements MediaMover.Listener,
         card.setContentDescription(name + " 폴더로 이동");
         card.setOnClickListener(onClick);
         parent.addView(card);
+        return card;
     }
 
     private void buildUi() {
@@ -660,11 +695,13 @@ public final class MainActivity extends Activity implements MediaMover.Listener,
         title.setPadding(dp(10), dp(8), dp(10), dp(8));
         title.setSingleLine(true);
         title.setEllipsize(TextUtils.TruncateAt.END);
+        title.setSingleLine(true);
+        title.setEllipsize(TextUtils.TruncateAt.END);
         title.setOnClickListener(v -> {
             List<Album> choices = new ArrayList<>();
             choices.add(null);
             choices.addAll(albums);
-            FolderPicker.show(this, "폴더", choices, thumbnails, null,
+            FolderPicker.show(this, "폴더", choices, null, thumbnails, null,
                     album -> openFolder(album == null ? null : album.relativePath));
         });
         header.addView(title, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
@@ -726,7 +763,7 @@ public final class MainActivity extends Activity implements MediaMover.Listener,
         all.setPadding(dp(12), 0, dp(12), 0);
         all.setOnClickListener(v -> {
             List<MediaItem> items = grid.selectedItems();
-            FolderPicker.show(this, items.size() + "개를 옮길 폴더", destinations(items), thumbnails,
+            FolderPicker.show(this, items.size() + "개를 옮길 폴더", destinations(items), currentFolder(items), thumbnails,
                     () -> askNewFolder(path -> moveTo(items, path)), album -> moveTo(items, album.relativePath));
         });
         heading.addView(all, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(44)));

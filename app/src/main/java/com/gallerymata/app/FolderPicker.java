@@ -14,18 +14,22 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ListView;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.function.Consumer;
 
-/** Searchable folder list. A null entry stands for "all photos". */
+/**
+ * Searchable folder list. A null entry stands for "all photos".
+ * The folder the files are already in is listed, but marked and not selectable.
+ */
 final class FolderPicker {
     private FolderPicker() { }
 
-    static void show(Activity activity, String title, List<Album> albums, Thumbnails thumbnails,
-                     Runnable onCreate, Consumer<Album> onPick) {
+    static void show(Activity activity, String title, List<Album> albums, String currentPath,
+                     Thumbnails thumbnails, Runnable onCreate, Consumer<Album> onPick) {
         float density = activity.getResources().getDisplayMetrics().density;
         int pad = Math.round(16 * density);
         List<Album> visible = new ArrayList<>(albums);
@@ -74,7 +78,8 @@ final class FolderPicker {
                     thumbnails.into(cover, album.items.get(0));
                 }
                 ((TextView) row.getChildAt(1)).setText(album == null ? "전체 사진"
-                        : album.name + "  " + album.items.size());
+                        : album.name + "  " + album.items.size() + (isCurrent(album, currentPath) ? "  · 현재 폴더" : ""));
+                row.setAlpha(isCurrent(album, currentPath) ? 0.5f : 1f);
                 return row;
             }
         };
@@ -85,6 +90,10 @@ final class FolderPicker {
         if (onCreate != null) builder.setNeutralButton("+ 새 폴더", (dialog, which) -> onCreate.run());
         AlertDialog dialog = builder.create();
         list.setOnItemClickListener((parent, view, position, id) -> {
+            if (isCurrent(visible.get(position), currentPath)) {
+                Toast.makeText(activity, "이미 이 폴더에 있습니다.", Toast.LENGTH_SHORT).show();
+                return;
+            }
             dialog.dismiss();
             onPick.accept(visible.get(position));
         });
@@ -103,5 +112,9 @@ final class FolderPicker {
             }
         });
         dialog.show();
+    }
+
+    private static boolean isCurrent(Album album, String path) {
+        return album != null && album.relativePath.equals(path);
     }
 }
